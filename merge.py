@@ -132,10 +132,15 @@ def extract_configs(raw_bytes: bytes) -> list[str]:
     found = []
     for line in text.splitlines():
         line = line.strip()
-        if not line or len(line) < 12 or " " in line:
+        if not line or len(line) < 12:
             continue
-        if line.startswith(PROTOCOLS):
-            found.append(line)
+        if not line.startswith(PROTOCOLS):
+            continue
+        # Only reject whitespace in the URI core before '#'; remarks after '#' often contain spaces
+        core_part = line.split("#", 1)[0]
+        if " " in core_part or "\t" in core_part:
+            continue
+        found.append(line)
     return found
 
 
@@ -163,7 +168,8 @@ def normalize_and_tag(config: str, author: str) -> tuple[str, str]:
 
     if "#" in config:
         core, remark = config.split("#", 1)
-        tagged_remark = f"{urllib.parse.quote(f'[{author}] ')}{remark}"
+        safe_remark = remark.replace(" ", "%20").replace("\t", "%20")
+        tagged_remark = f"{urllib.parse.quote(f'[{author}] ')}{safe_remark}"
         return core, f"{core}#{tagged_remark}"
     return config, f"{config}#{urllib.parse.quote(f'[{author}]')}"
 
@@ -214,7 +220,6 @@ def process_readme_links_repo(author: str, repo: str) -> tuple[str, str, int, li
 
     readme_text = readme_raw.decode("utf-8", errors="ignore")
     urls = sorted(set(URL_RE.findall(readme_text)))
-    # Filter out obvious non-config assets
     sub_urls = [
         u for u in urls
         if not any(u.lower().endswith(ext) for ext in (".png", ".jpg", ".svg", ".md", ".yaml", ".yml", ".json", ".html"))
@@ -230,65 +235,75 @@ def process_readme_links_repo(author: str, repo: str) -> tuple[str, str, int, li
     return author, repo, len(sub_urls), configs
 
 
+def write_capped(path: str, configs: list[str], max_bytes: int) -> tuple[int, int]:
+    written: list[str] = []
+    current_bytes = 0
+    for cfg in configs:
+        line_bytes = len(cfg.encode("utf-8")) + 1
+        if current_bytes + line_bytes > max_bytes:
+            break
+        written.append(cfg)
+        current_bytes += line_bytes
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(written) + "\n")
+    return len(written), current_bytes
+
+
 def main():
     seen_global: set[str] = set()
-    final_configs: list[str] = []
+    direct_configs: list[str] = []
+    all_configs: list[str] = []
     stats: list[tuple[str, str, int, int, int]] = []
 
-    all_tasks = [(process_direct_repo, a, r) for a, r in DIRECT_REPOS] + [
-        (process_readme_links_repo, a, r) for a, r in README_LINK_REPOS
-    ]
-
-    for fn, author, repo in all_tasks:
-        author, repo, src_count, raw_configs = fn(author, repo)
+    for author, repo in DIRECT_REPOS:
+        author, repo, src_count, raw_configs = process_direct_repo(author, repo)
         added_for_author = 0
         for cfg in raw_configs:
             key, tagged = normalize_and_tag(cfg, author)
             if key in seen_global:
                 continue
             seen_global.add(key)
-            final_configs.append(tagged)
+            direct_configs.append(tagged)
+            all_configs.append(tagged)
             added_for_author += 1
             if MAX_PER_AUTHOR > 0 and added_for_author >= MAX_PER_AUTHOR:
                 break
         stats.append((author, repo, src_count, len(raw_configs), added_for_author))
         print(f"    -> unique added for {author}: {added_for_author}")
 
-    # Write plain-text unified subscription (native v2rayNG format)
-    # Guard against GitHub's 100 MB single-file hard limit (~90 MB safe cap)
-    max_bytes = 90 * 1024 * 1024
-    written_configs: list[str] = []
-    current_bytes = 0
-    for cfg in final_configs:
-        line_bytes = len(cfg.encode("utf-8")) + 1
-        if current_bytes + line_bytes > max_bytes:
-            break
-        written_configs.append(cfg)
-        current_bytes += line_bytes
+    for author, repo in README_LINK_REPOS:
+        author, repo, src_count, raw_configs = process_readme_links_repo(author, repo)
+        added_for_author = 0
+        for cfg in raw_configs:
+            key, tagged = normalize_and_tag(cfg, author)
+            if key in seen_global:
+                continue
+            seen_global.add(key)
+            all_configs.append(tagged)
+            added_for_author += 1
+            if MAX_PER_AUTHOR > 0 and added_for_author >= MAX_PER_AUTHOR:
+                break
+        stats.append((author, repo, src_count, len(raw_configs), added_for_author))
+        print(f"    -> unique added for {author}: {added_for_author}")
 
-    plain_output = "\n".join(written_configs) + "\n"
-    with open("all_configs.txt", "w", encoding="utf-8") as f:
-        f.write(plain_output)
-
-    # Also write base64 version if within safe GitHub file size (< 70 MB encoded)
-    if len(plain_output.encode("utf-8")) < 50 * 1024 * 1024:
-        b64_output = base64.b64encode(plain_output.encode("utf-8")).decode("ascii")
-        with open("all_configs_base64.txt", "w", encoding="utf-8") as f:
-            f.write(b64_output)
-    elif os.path.exists("all_configs_base64.txt"):
-        os.remove("all_configs_base64.txt")
+    # 1) Full unified file with all 17 authors (capped at 90 MB for GitHub's 100 MB file limit)
+    all_cnt, all_bytes = write_capped("all_configs.txt", all_configs, 90 * 1024 * 1024)
+    # 2) Direct 16 authors only (fits under jsDelivr's 50 MB CDN limit & faster on mobile v2rayNG)
+    dir_cnt, dir_bytes = write_capped("all_16_direct.txt", direct_configs, 48 * 1024 * 1024)
 
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
         "# Unified v2rayNG Subscription (All 17 Authors)",
         "",
         f"Last updated: **{now_utc}**",
-        f"Total unique configs: **{len(written_configs):,}** ({current_bytes / (1024 * 1024):.2f} MB)",
         "",
-        "## Subscription URL (v2rayNG)",
+        "## Subscription Links (v2rayNG)",
         "",
-        "- **Raw GitHub:** `https://raw.githubusercontent.com/Egor09390/v2ray-all-authors-sub/main/all_configs.txt`",
-        "- **jsDelivr CDN:** `https://cdn.jsdelivr.net/gh/Egor09390/v2ray-all-authors-sub@main/all_configs.txt`",
+        f"- **All 17 authors (`{all_cnt:,}` configs, {all_bytes / (1024 * 1024):.2f} MB):**",
+        "  `https://raw.githubusercontent.com/Egor09390/v2ray-all-authors-sub/main/all_configs.txt`",
+        f"- **Direct 16 authors (`{dir_cnt:,}` configs, {dir_bytes / (1024 * 1024):.2f} MB — lighter & jsDelivr CDN compatible):**",
+        "  `https://raw.githubusercontent.com/Egor09390/v2ray-all-authors-sub/main/all_16_direct.txt`",
+        "  `https://cdn.jsdelivr.net/gh/Egor09390/v2ray-all-authors-sub@main/all_16_direct.txt`",
         "",
         "## Breakdown by Author",
         "",
@@ -304,7 +319,7 @@ def main():
     with open("README.md", "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
 
-    print(f"\nDONE: {len(written_configs):,} unique configs ({current_bytes / (1024 * 1024):.2f} MB)")
+    print(f"\nDONE: all={all_cnt:,} ({all_bytes / (1024 * 1024):.2f} MB), direct16={dir_cnt:,} ({dir_bytes / (1024 * 1024):.2f} MB)")
 
 
 if __name__ == "__main__":
